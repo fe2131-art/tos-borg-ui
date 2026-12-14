@@ -1,0 +1,184 @@
+version: "3.8"
+
+services:
+  __APP_ID__:
+    # Borg-UI 2.4.12 is a web interface for BorgBackup: create,
+    # schedule and restore backups, browse archives, manage
+    # repositories (local, SSH, SFTP) and automate maintenance
+    # from one interface. BorgBackup 1.x and 2.x binaries are
+    # bundled inside the image, so this is a single container;
+    # no external database or service is needed. Redis is only
+    # an optional archive-browsing cache upstream (the plain
+    # docker run in the upstream README ships no Redis), so this
+    # package does not bundle it.
+    # Packaged unmodified from the upstream author's official
+    # Docker Hub image ainullcode/borg-ui:2.4.12, version-pinned
+    # for amd64 and arm64 (digests verified from the Docker Hub
+    # API this run: amd64 620eaae409c5a6c155ee8bf1e356902dee6470dd4e417b4d1b38e19e58cd5a6f,
+    # arm64 52ada1bfcb4a24aa1bd1537091a767d3e270f2bde80676573861078a906bfcb5),
+    # not latest. The image is about 214 MB (amd64) / 210 MB
+    # (arm64). Licence: AGPL-3.0 (upstream LICENSE bundled
+    # verbatim as upstream-LICENSE.txt; byte-identical to the
+    # canonical AGPL-3.0 text). Borg UI is a project of Karan
+    # Hudia and contributors. This package is not affiliated
+    # with or endorsed by the upstream author.
+    # The upstream image runs as root by default and its stock
+    # entrypoint needs root (usermod/groupmod/chown, gosu to
+    # the borg user). This package never starts as root: it
+    # runs as the borg user the image already ships
+    # (uid/gid 1001:1001) and replaces the stock entrypoint
+    # with a wrapper that performs only the steps that work
+    # unprivileged (see below). No privileged mode, no host
+    # networking, no devices, no docker.sock mount, no
+    # DAC_READ_SEARCH capability: backups of the mounted
+    # source folder are read as the borg user only, so files
+    # readable only by root on the NAS are not backed up.
+    image: ainullcode/borg-ui:2.4.12
+    container_name: __APP_ID__
+    restart: unless-stopped
+    user: "1001:1001"
+    # First start, before the web server accepts any request:
+    # the upstream image ships a published default admin
+    # password (admin/admin123), so this package never lets an
+    # instance start with it. The wrapper generates a random
+    # 24-character admin password on first start and stores it
+    # mode 600 in /data/private/admin-password.txt (never
+    # printed to the log), then hands it to the server through
+    # the upstream-supported INITIAL_ADMIN_PASSWORD variable.
+    # Upstream only applies that variable while creating the
+    # very first admin user (app/core/security.py
+    # create_first_user: it returns early once an admin user
+    # exists), so reusing the stored value on later starts
+    # cannot reset a password the administrator chose. The
+    # first admin is also flagged must_change_password, so the
+    # first sign-in forces a password change. Sign in as admin
+    # with the generated password and change it in
+    # Settings > Account. To rotate it, stop the app, delete
+    # admin-password.txt, change the password in the admin
+    # area first if the current one is known, and start again.
+    # The wrapper then runs the stock entrypoint's
+    # unprivileged steps itself: database upgrade (aborts the
+    # boot on failure, as upstream does), SSH key deployment
+    # (best effort), the Borg keyfiles symlink into /data,
+    # and the This-machine snapshot folders under /local
+    # (best effort). It deliberately skips the stock
+    # entrypoint's root-only steps (UID/GID remap, chown,
+    # gosu, /run bookkeeping, the read-all capability probe);
+    # the app itself runs as borg (1001) either way. The
+    # background package-installation job is kept best-effort
+    # as upstream runs it (it only installs packages queued
+    # from the Packages page and tolerates failure).
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        set -e
+        mkdir -p /data/private /data/ssh_keys /data/borg_keys /home/borg/.cache/borg /home/borg/.config/borg
+        if [ ! -s /data/private/admin-password.txt ]; then
+          umask 077
+          head -c 300 /dev/urandom | tr -dc 'A-Za-z0-9' | head -c 24 > /data/private/admin-password.txt.tmp
+          chmod 600 /data/private/admin-password.txt.tmp
+          mv /data/private/admin-password.txt.tmp /data/private/admin-password.txt
+        fi
+        INITIAL_ADMIN_PASSWORD="$(cat /data/private/admin-password.txt)"
+        export INITIAL_ADMIN_PASSWORD
+        if [ -d /home/borg/.ssh ] && [ ! -L /home/borg/.ssh ]; then
+          if [ "$(ls -A /home/borg/.ssh 2>/dev/null)" ]; then
+            cp -a /home/borg/.ssh/. /data/ssh_keys/
+          fi
+          rm -rf /home/borg/.ssh
+        fi
+        ln -sfn /data/ssh_keys /home/borg/.ssh
+        chmod 700 /data/ssh_keys 2>/dev/null || true
+        if [ -d /home/borg/.config/borg/keys ] && [ ! -L /home/borg/.config/borg/keys ]; then
+          cp -a /home/borg/.config/borg/keys/. /data/borg_keys/ 2>/dev/null || true
+          rm -rf /home/borg/.config/borg/keys
+        fi
+        ln -sfn /data/borg_keys /home/borg/.config/borg/keys
+        chmod 700 /data/borg_keys 2>/dev/null || true
+        chmod 600 /data/borg_keys/* 2>/dev/null || true
+        for dir in borg-ui borg-ui-restored; do
+          mkdir -p "/local/var/backups/$dir" 2>/dev/null && chmod 700 "/local/var/backups/$dir" 2>/dev/null || echo "[borg-ui] Warning: could not prepare /local/var/backups/$dir"
+        done
+        cd /app
+        export PYTHONPATH=/app
+        python3 -m app.database.db_upgrade
+        python3 /app/app/scripts/deploy_ssh_key.py || echo "[borg-ui] Warning: SSH key deployment failed"
+        (
+          sleep 5
+          python3 /app/app/scripts/startup_packages.py || echo "[borg-ui] Warning: package startup failed"
+        ) &
+        exec gunicorn app.main:app \
+          --bind 0.0.0.0:8081 \
+          --workers 1 \
+          --worker-class app.gunicorn_worker.BorgUIWorker \
+          --timeout 0 \
+          --graceful-timeout 30 \
+          --worker-tmp-dir /dev/shm \
+          --access-logfile /dev/null \
+          --error-logfile -
+    environment:
+      - PUID=1001
+      - PGID=1001
+      - PORT=8081
+      - ENVIRONMENT=production
+      - DATA_DIR=/data
+      - BORG_CACHE_DIR=/home/borg/.cache/borg
+      - LOCAL_MOUNT_POINTS=/local
+      - ENABLE_CRON_BACKUPS=false
+      # No licence-service contact: upstream starts a 30-day
+      # full-access trial when a new install reaches its
+      # activation service (license.borgui.com) and then
+      # refreshes hourly. With this setting false the instance
+      # starts on the free Community plan and never contacts
+      # the service on its own (verified in app/main.py and
+      # docs/trust.md); plan upgrades only happen if an admin
+      # enters a licence key in Settings. The Community plan
+      # runs the whole backup workflow; the paid Pro and
+      # Enterprise plans add fleet features (multi-repository
+      # plans, rclone, remote clients, container backups,
+      # reports, RBAC) that this package does not configure.
+      - ENABLE_STARTUP_LICENSE_SYNC=false
+      # No error reports: upstream sends error reports to its
+      # analytics ingest (t.borgui.com) by default in
+      # production. This setting switches the sender off.
+      # Usage analytics in the web UI itself starts on and
+      # shows an opt-out banner on first login; decline it in
+      # Settings > Preferences (see the descript).
+      - ERROR_REPORTING_ENABLED=false
+    # Three mounts under the app data folder. data/ holds the
+    # SQLite database (borg.db), the generated secret key, SSH
+    # key material, Borg keyfiles, logs and the generated
+    # admin-password.txt. cache/ holds the Borg chunk cache.
+    # source/ is the folder Borg UI sees as /local: put the
+    # files to back up under it (reachable from the TOS file
+    # manager) and create local Borg repositories under it
+    # (for example /local/repos/laptop). Borg UI cannot see
+    # host paths outside the mounted folders. Deleting the app
+    # data folder deletes the accounts, the configuration, the
+    # repositories stored under source/ and the generated
+    # admin password together, so keep a private backup of it.
+    volumes:
+      - /Volume1/DockerAppData/__APP_ID__/data:/data
+      - /Volume1/DockerAppData/__APP_ID__/cache:/home/borg/.cache/borg
+      - /Volume1/DockerAppData/__APP_ID__/source:/local:rw
+    # Web UI: http://<NAS>:19214/ (8081 inside the container).
+    # No other port is published. Plain HTTP, so keep port
+    # 19214 on a trusted LAN only and never forward it to the
+    # internet.
+    ports:
+      - "19214:8081"
+    # Healthcheck: the image ships curl, so probe the login
+    # page on loopback (200 without authentication, same probe
+    # as the image's own HEALTHCHECK).
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://127.0.0.1:8081/"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+
+x-app-meta:
+  web:
+    port: 19214
+    protocol: http
